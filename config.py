@@ -12,6 +12,12 @@ class Settings(BaseSettings):
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
 
+    # Part 14 lite: password-reset links are printed to the terminal in
+    # development instead of being delivered by an email service.
+    environment: str = "development"
+    frontend_url: str = "http://localhost:8000"
+    reset_token_expire_minutes: int = 60
+
     max_upload_size_bytes: int = 5 * 1024 * 1024
 
     posts_per_page: int = 10

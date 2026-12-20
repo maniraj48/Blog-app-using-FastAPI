@@ -1,7 +1,7 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, Query
-from sqlalchemy import select
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status, UploadFile, Query
+from sqlalchemy import delete as sql_delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from PIL import UnidentifiedImageError
@@ -12,20 +12,35 @@ from image_utils import delete_profile_image, process_profile_image
 
 import models
 from database import get_db
-from schemas import PostResponse, UserCreate, UserUpdate, Token, UserPublic, UserPrivate, PaginatedPostsResponse
+from schemas import (
+    ChangePasswordRequest,
+    ForgotPasswordRequest,
+    MessageResponse,
+    PaginatedPostsResponse,
+    PostResponse,
+    ResetPasswordRequest,
+    Token,
+    UserCreate,
+    UserPrivate,
+    UserPublic,
+    UserUpdate,
+)
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from fastapi.security import OAuth2PasswordRequestForm
 
 
 from sqlalchemy import func, select
 
 from auth import (
+    CurrentUser,
     create_access_token,
+    generate_reset_token,
     hash_password,
+    hash_reset_token,
     verify_password,
-    CurrentUser
 )
+from email_utils import send_password_reset_email
 
 from config import settings
 
@@ -108,6 +123,145 @@ async def get_current_user(current_user: CurrentUser):
     """Get the currently authenticated user."""
     return current_user
 
+
+
+@router.post(
+    "/forgot-password",
+    response_model=MessageResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def forgot_password(
+    request_data: ForgotPasswordRequest,
+    background_tasks: BackgroundTasks,
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    """Create a reset token without revealing whether the email exists."""
+    result = await db.execute(
+        select(models.User).where(
+            func.lower(models.User.email) == request_data.email.lower(),
+        ),
+    )
+    user = result.scalars().first()
+
+    if user:
+        # A new request invalidates every earlier reset link for this user.
+        await db.execute(
+            sql_delete(models.PasswordResetToken).where(
+                models.PasswordResetToken.user_id == user.id,
+            ),
+        )
+
+        raw_token = generate_reset_token()
+        reset_token = models.PasswordResetToken(
+            user_id=user.id,
+            token_hash=hash_reset_token(raw_token),
+            expires_at=datetime.now(UTC)
+            + timedelta(minutes=settings.reset_token_expire_minutes),
+        )
+        db.add(reset_token)
+        await db.commit()
+
+        # Only simple values are passed to the background task. The database
+        # session may be closed by the time the task runs.
+        background_tasks.add_task(
+            send_password_reset_email,
+            user.email,
+            user.username,
+            raw_token,
+        )
+
+    return MessageResponse(
+        detail=(
+            "If an account exists with this email, a password reset link "
+            "has been generated."
+        ),
+    )
+
+
+@router.post("/reset-password", response_model=MessageResponse)
+async def reset_password(
+    request_data: ResetPasswordRequest,
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    """Reset a password with a valid, unexpired, single-use token."""
+    result = await db.execute(
+        select(models.PasswordResetToken).where(
+            models.PasswordResetToken.token_hash
+            == hash_reset_token(request_data.token),
+        ),
+    )
+    reset_token = result.scalars().first()
+
+    if not reset_token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired reset token",
+        )
+
+    expires_at = reset_token.expires_at
+    if expires_at.tzinfo is None:
+        # SQLite does not preserve timezone information.
+        expires_at = expires_at.replace(tzinfo=UTC)
+
+    if expires_at <= datetime.now(UTC):
+        await db.delete(reset_token)
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired reset token",
+        )
+
+    result = await db.execute(
+        select(models.User).where(models.User.id == reset_token.user_id),
+    )
+    user = result.scalars().first()
+    if not user:
+        await db.delete(reset_token)
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired reset token",
+        )
+
+    user.password_hash = hash_password(request_data.new_password)
+
+    # Deleting every token makes the used link single-use and invalidates
+    # any other outstanding reset links for this account.
+    await db.execute(
+        sql_delete(models.PasswordResetToken).where(
+            models.PasswordResetToken.user_id == user.id,
+        ),
+    )
+    await db.commit()
+
+    return MessageResponse(detail="Password reset successfully")
+
+
+@router.patch("/me/password", response_model=MessageResponse)
+async def change_password(
+    request_data: ChangePasswordRequest,
+    current_user: CurrentUser,
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    """Change the logged-in user's password after verifying the current one."""
+    if not verify_password(
+        request_data.current_password,
+        current_user.password_hash,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Current password is incorrect",
+        )
+
+    current_user.password_hash = hash_password(request_data.new_password)
+    await db.execute(
+        sql_delete(models.PasswordResetToken).where(
+            models.PasswordResetToken.user_id == current_user.id,
+        ),
+    )
+    await db.commit()
+
+    return MessageResponse(detail="Password changed successfully")
 
 
 @router.get("/{user_id}", response_model=UserPublic)
